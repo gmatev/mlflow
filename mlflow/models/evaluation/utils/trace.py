@@ -111,14 +111,22 @@ def configure_autologging_for_evaluation(enable_tracing: bool = True):
         yield
     finally:
         # Remove post-import hooks and patches the are registered during the evaluation.
-        for module, hooks in new_import_hooks.items():
+        for module in new_import_hooks:
             # Restore original post-import hooks if any. Note that we don't use
             # register_post_import_hook method to bypass some pre-checks and just
             # restore the original state.
-            if hooks is None:
+            original_hooks = original_import_hooks[module]
+            if original_hooks is None:
+                # No entry existed before, so the key must not survive. A lingering entry
+                # keeps MLflow's import finder in the import path for that module forever.
                 _post_import_hooks.pop(module, None)
-            else:
-                _post_import_hooks[module] = original_import_hooks[module]
+            elif _post_import_hooks.get(module) != []:
+                # An empty list means the hooks fired inside the evaluation window, so the
+                # module is imported and the list records that. It is left alone, because
+                # writing the stale snapshot back would move the module to the deferred
+                # state, where a hook registered later is appended to a list that never
+                # fires. Otherwise the earlier hooks never fired, so they are restored.
+                _post_import_hooks[module] = original_hooks
 
         # If any autologging configuration is updated, restore original autologging configurations.
         for flavor, new_config in AUTOLOGGING_INTEGRATIONS.copy().items():

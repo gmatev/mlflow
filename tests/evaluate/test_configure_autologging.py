@@ -8,7 +8,11 @@ import pytest
 
 from mlflow.models.evaluation.utils.trace import configure_autologging_for_evaluation
 from mlflow.utils.autologging_utils import AUTOLOGGING_INTEGRATIONS
-from mlflow.utils.import_hooks import _post_import_hooks, notify_module_loaded
+from mlflow.utils.import_hooks import (
+    _post_import_hooks,
+    notify_module_loaded,
+    register_post_import_hook,
+)
 
 # Stub flavors owned by this test module. Insertion order is load bearing: "stub_omega"
 # is the last key, the position `bedrock` occupies in the real `FLAVOR_TO_MODULE_NAME`,
@@ -40,6 +44,10 @@ def _reference_autolog(
     would make `_should_enable_tracing` return `False` and silently route every test down
     the `autolog(disable=True)` branch.
     """
+
+
+def _reference_import_hook(module: types.ModuleType) -> None:
+    """Signature template for post-import hooks owned by callers other than MLflow eval."""
 
 
 @pytest.fixture(autouse=True)
@@ -135,3 +143,56 @@ def test_hook_ignores_unresolvable_input(autolog_supported: bool, hook_input: ob
     stubs["stub_beta"].assert_not_called()
     stubs["stub_unused"].assert_not_called()
     stubs["stub_omega"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "imported_module_name",
+    [
+        pytest.param("stub_alpha_lib", id="hook_fired_inside_window"),
+        pytest.param(STUB_UNREGISTERED_MODULE, id="no_hook_fired_inside_window"),
+    ],
+)
+def test_teardown_removes_modules_that_had_no_earlier_hook(imported_module_name: str):
+    with stub_flavors(STUB_FLAVOR_TO_MODULE):
+        with configure_autologging_for_evaluation():
+            notify_module_loaded(types.ModuleType(imported_module_name))
+
+    assert "stub_alpha_lib" not in _post_import_hooks
+    assert "stub_beta_lib" not in _post_import_hooks
+    assert "stub_unused_lib" not in _post_import_hooks
+    assert "stub_omega_lib" not in _post_import_hooks
+    assert None not in _post_import_hooks.values()
+
+
+def test_teardown_keeps_empty_marker_when_earlier_hooks_fired(monkeypatch: pytest.MonkeyPatch):
+    earlier_hook = mock.create_autospec(_reference_import_hook)
+    later_hook = mock.create_autospec(_reference_import_hook)
+    # Direct assignment is the codebase convention for seeding a deferred hook list
+    # without letting `register_post_import_hook` fire it. See
+    # tests/tracking/fluent/test_fluent_autolog.py:146-147.
+    _post_import_hooks["stub_alpha_lib"] = [earlier_hook]
+    already_imported = types.ModuleType("stub_alpha_lib")
+    monkeypatch.setitem(sys.modules, "stub_alpha_lib", already_imported)
+
+    with stub_flavors(STUB_FLAVOR_TO_MODULE):
+        with configure_autologging_for_evaluation():
+            notify_module_loaded(types.ModuleType("stub_alpha_lib"))
+
+    assert _post_import_hooks["stub_alpha_lib"] == []
+
+    # The empty marker means "already imported", so a later registration fires at once
+    # instead of being appended to a list that will never fire again.
+    register_post_import_hook(later_hook, "stub_alpha_lib", overwrite=True)
+    later_hook.assert_called_once_with(already_imported)
+
+
+def test_teardown_restores_unfired_earlier_hooks():
+    earlier_hook = mock.create_autospec(_reference_import_hook)
+    _post_import_hooks["stub_alpha_lib"] = [earlier_hook]
+
+    with stub_flavors(STUB_FLAVOR_TO_MODULE):
+        with configure_autologging_for_evaluation():
+            pass
+
+    assert _post_import_hooks["stub_alpha_lib"] == [earlier_hook]
+    earlier_hook.assert_not_called()
