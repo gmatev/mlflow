@@ -1,7 +1,7 @@
 import contextlib
 import sys
 import types
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from unittest import mock
 
 import pytest
@@ -50,13 +50,29 @@ def _reference_import_hook(module: types.ModuleType) -> None:
     """Signature template for post-import hooks owned by callers other than MLflow eval."""
 
 
+def _hooks_snapshot() -> dict[str, list[Callable[[types.ModuleType], None]] | None]:
+    """Copy the hook registry, hook lists included, so in-place mutation is detectable."""
+    return {
+        module_name: hooks if hooks is None else list(hooks)
+        for module_name, hooks in _post_import_hooks.items()
+    }
+
+
 @pytest.fixture(autouse=True)
 def post_import_hooks_guard() -> Iterator[None]:
-    assert _post_import_hooks == {}
+    """Assert this module leaves the process-wide hook registry exactly as it found it.
+
+    The registry is never empty in a full test session: importing
+    `mlflow.models.evaluation.evaluator_registry` registers a hook on the registry
+    module itself, which leaves a permanent entry nothing removes. So the guard diffs
+    against the entries present at setup instead of demanding an empty registry.
+    """
+    assert not set(OWNED_MODULE_NAMES) & _post_import_hooks.keys()
+    entries_before = _hooks_snapshot()
     yield
     for module_name in OWNED_MODULE_NAMES:
         _post_import_hooks.pop(module_name, None)
-    assert _post_import_hooks == {}
+    assert _hooks_snapshot() == entries_before
 
 
 @contextlib.contextmanager
