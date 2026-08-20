@@ -1,3 +1,4 @@
+import importlib.util
 import sys
 import types
 
@@ -145,3 +146,67 @@ def test_hook_ignores_unmapped_module(recorded_autolog_calls):
         hook(types.ModuleType("not_a_flavor_module"))
 
         assert recorded_autolog_calls[already_fired:] == []
+
+
+def _find_spec_or_none(module_name: str):
+    """`importlib.util.find_spec` without raising for a module whose parent isn't installed."""
+    try:
+        return importlib.util.find_spec(module_name)
+    except (ImportError, ValueError):
+        return None
+
+
+def test_exit_restores_registry_snapshot(recorded_autolog_calls):
+    before = dict(import_hooks._post_import_hooks)
+
+    with configure_autologging_for_evaluation():
+        pass
+
+    assert import_hooks._post_import_hooks == before
+
+
+def test_exit_preserves_already_imported_marker(recorded_autolog_calls, monkeypatch):
+    """
+    A `[]` value means "the module was already imported and its hooks already fired" -- it must
+    survive exit unchanged, not be popped or overwritten with `None`
+    (mlflow/utils/import_hooks/__init__.py:38-42).
+    """
+    if not DEFERRED_MODULES:
+        pytest.skip("every autolog-capable flavor module is already imported")
+
+    for module_name in DEFERRED_MODULES:
+        monkeypatch.setitem(sys.modules, module_name, types.ModuleType(module_name))
+        import_hooks._post_import_hooks[module_name] = []
+
+    with configure_autologging_for_evaluation():
+        pass
+
+    for module_name in DEFERRED_MODULES:
+        assert module_name in import_hooks._post_import_hooks
+        assert import_hooks._post_import_hooks[module_name] == []
+
+
+def test_exit_pops_keys_for_modules_imported_during_block(recorded_autolog_calls):
+    before = set(import_hooks._post_import_hooks)
+    absent_before = set(SUPPORTED_MODULE_TO_FLAVOR) - before
+
+    with configure_autologging_for_evaluation():
+        for module_name in DEFERRED_MODULES:
+            import_hooks.notify_module_loaded(types.ModuleType(module_name))
+
+    assert absent_before.isdisjoint(import_hooks._post_import_hooks)
+
+
+def test_find_spec_stops_intercepting_after_exit(recorded_autolog_calls):
+    installed_deferred_modules = [m for m in DEFERRED_MODULES if _find_spec_or_none(m) is not None]
+    if not installed_deferred_modules:
+        pytest.skip("no supported flavor module is both installed and not yet imported")
+
+    module_name = installed_deferred_modules[0]
+    finder = import_hooks.ImportHookFinder()
+
+    with configure_autologging_for_evaluation():
+        spec = finder.find_spec(module_name, None)
+        assert isinstance(spec.loader, import_hooks._ImportHookChainedLoader)
+
+    assert finder.find_spec(module_name, None) is None

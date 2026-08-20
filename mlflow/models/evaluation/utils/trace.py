@@ -46,7 +46,6 @@ def configure_autologging_for_evaluation(enable_tracing: bool = True):
         enable_tracing (bool): Whether to enable tracing for the supported flavors during eval.
     """
     original_import_hooks = {}
-    new_import_hooks = {}
 
     # AUTOLOGGING_INTEGRATIONS can change during we iterate over flavors and enable/disable
     # autologging, therefore, we snapshot the current configuration to restore it later.
@@ -113,7 +112,6 @@ def configure_autologging_for_evaluation(enable_tracing: bool = True):
         module = FLAVOR_TO_MODULE_NAME[flavor]
         try:
             original_import_hooks[module] = get_post_import_hooks(module)
-            new_import_hooks[module] = _setup_autolog
             register_post_import_hook(_setup_autolog, module, overwrite=True)
         except Exception:
             _logger.debug(f"Failed to register post-import hook for {flavor}.", exc_info=True)
@@ -122,14 +120,19 @@ def configure_autologging_for_evaluation(enable_tracing: bool = True):
         yield
     finally:
         # Remove post-import hooks and patches the are registered during the evaluation.
-        for module, hooks in new_import_hooks.items():
-            # Restore original post-import hooks if any. Note that we don't use
-            # register_post_import_hook method to bypass some pre-checks and just
-            # restore the original state.
+        for module, hooks in original_import_hooks.items():
+            # `None` means the key was absent before entry, so remove it: ImportHookFinder.find_spec
+            # gates on key presence, not on the value (import_hooks/__init__.py:308), so leaving a
+            # `None` value behind would keep MLflow intercepting future imports of that module.
+            # `[]` means the module was already imported and its hooks had already fired before
+            # entry -- that value is meaningful (it marks the module as "already imported") and
+            # must be written back rather than popped. Note that we don't use
+            # register_post_import_hook to bypass some pre-checks and just restore the original
+            # state.
             if hooks is None:
                 _post_import_hooks.pop(module, None)
             else:
-                _post_import_hooks[module] = original_import_hooks[module]
+                _post_import_hooks[module] = hooks
 
         # If any autologging configuration is updated, restore original autologging configurations.
         for flavor, new_config in AUTOLOGGING_INTEGRATIONS.copy().items():
