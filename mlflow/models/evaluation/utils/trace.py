@@ -37,10 +37,49 @@ def configure_autologging_for_evaluation(enable_tracing: bool = True):
     """
     original_import_hooks = {}
     new_import_hooks = {}
+    module_to_flavor_config: dict[str, tuple[str, dict[str, Any]]] = {}
 
     # AUTOLOGGING_INTEGRATIONS can change during we iterate over flavors and enable/disable
     # autologging, therefore, we snapshot the current configuration to restore it later.
     global_config_snapshot = AUTOLOGGING_INTEGRATIONS.copy()
+
+    # NB: A single hook serves every flavor and resolves its own flavor from the module it
+    # receives. Defining one hook per flavor inside the loop below would make every deferred
+    # hook share the loop variable's cell, so all of them would configure the last flavor.
+    @autologging_conf_lock
+    def _setup_autolog(module):
+        module_name = getattr(module, "__name__", None)
+        if (flavor_config := module_to_flavor_config.get(module_name)) is None:
+            _logger.debug(f"No flavor is registered for the imported module {module_name}.")
+            return
+
+        flavor, original_config = flavor_config
+        try:
+            autolog = get_autolog_function(flavor)
+
+            # If tracing is supported and not explicitly disabled, enable it.
+            if enable_tracing and _should_enable_tracing(flavor, global_config_snapshot):
+                new_config = {
+                    k: False if k.startswith("log_") else v for k, v in original_config.items()
+                }
+                # log_models needs to be disabled
+                # so we don't init LoggedModels during eval for some GenAI flavors
+                new_config |= {"log_traces": True, "silent": True, "log_models": False}
+                _kwargs_safe_invoke(autolog, new_config)
+
+                global _SHOWN_TRACE_MESSAGE_BEFORE
+                if not _SHOWN_TRACE_MESSAGE_BEFORE:
+                    _logger.info(
+                        "Auto tracing is temporarily enabled during the model evaluation "
+                        "for computing some metrics and debugging. To disable tracing, call "
+                        "`mlflow.autolog(disable=True)`."
+                    )
+                    _SHOWN_TRACE_MESSAGE_BEFORE = True
+            else:
+                autolog(disable=True)
+
+        except Exception:
+            _logger.debug(f"Failed to update autologging config for {flavor}.", exc_info=True)
 
     for flavor in FLAVOR_TO_MODULE_NAME:
         if not is_autolog_supported(flavor):
@@ -52,40 +91,15 @@ def configure_autologging_for_evaluation(enable_tracing: bool = True):
         if original_config.get("disable", False):
             continue
 
+        module = FLAVOR_TO_MODULE_NAME[flavor]
+        # The config is captured here rather than read when the hook fires, so that the hook
+        # applies the configuration as it stood when the evaluation window opened.
+        module_to_flavor_config[module] = (flavor, original_config)
+
         # NB: Using post-import hook to configure the autologging lazily when the target
         # flavor's module is imported, rather than configuring it immediately. This is
         # because the evaluation code usually only uses a subset of the supported flavors,
         # hence we want to avoid unnecessary overhead of configuring all flavors.
-        @autologging_conf_lock
-        def _setup_autolog(module):
-            try:
-                autolog = get_autolog_function(flavor)
-
-                # If tracing is supported and not explicitly disabled, enable it.
-                if enable_tracing and _should_enable_tracing(flavor, global_config_snapshot):
-                    new_config = {
-                        k: False if k.startswith("log_") else v for k, v in original_config.items()
-                    }
-                    # log_models needs to be disabled
-                    # so we don't init LoggedModels during eval for some GenAI flavors
-                    new_config |= {"log_traces": True, "silent": True, "log_models": False}
-                    _kwargs_safe_invoke(autolog, new_config)
-
-                    global _SHOWN_TRACE_MESSAGE_BEFORE
-                    if not _SHOWN_TRACE_MESSAGE_BEFORE:
-                        _logger.info(
-                            "Auto tracing is temporarily enabled during the model evaluation "
-                            "for computing some metrics and debugging. To disable tracing, call "
-                            "`mlflow.autolog(disable=True)`."
-                        )
-                        _SHOWN_TRACE_MESSAGE_BEFORE = True
-                else:
-                    autolog(disable=True)
-
-            except Exception:
-                _logger.debug(f"Failed to update autologging config for {flavor}.", exc_info=True)
-
-        module = FLAVOR_TO_MODULE_NAME[flavor]
         try:
             original_import_hooks[module] = get_post_import_hooks(module)
             new_import_hooks[module] = _setup_autolog
@@ -97,14 +111,22 @@ def configure_autologging_for_evaluation(enable_tracing: bool = True):
         yield
     finally:
         # Remove post-import hooks and patches the are registered during the evaluation.
-        for module, hooks in new_import_hooks.items():
+        for module in new_import_hooks:
             # Restore original post-import hooks if any. Note that we don't use
             # register_post_import_hook method to bypass some pre-checks and just
             # restore the original state.
-            if hooks is None:
+            original_hooks = original_import_hooks[module]
+            if original_hooks is None:
+                # No entry existed before, so the key must not survive. A lingering entry
+                # keeps MLflow's import finder in the import path for that module forever.
                 _post_import_hooks.pop(module, None)
-            else:
-                _post_import_hooks[module] = original_import_hooks[module]
+            elif _post_import_hooks.get(module) != []:
+                # An empty list means the hooks fired inside the evaluation window, so the
+                # module is imported and the list records that. It is left alone, because
+                # writing the stale snapshot back would move the module to the deferred
+                # state, where a hook registered later is appended to a list that never
+                # fires. Otherwise the earlier hooks never fired, so they are restored.
+                _post_import_hooks[module] = original_hooks
 
         # If any autologging configuration is updated, restore original autologging configurations.
         for flavor, new_config in AUTOLOGGING_INTEGRATIONS.copy().items():
