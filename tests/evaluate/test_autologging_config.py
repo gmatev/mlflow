@@ -210,3 +210,116 @@ def test_find_spec_stops_intercepting_after_exit(recorded_autolog_calls):
         assert isinstance(spec.loader, import_hooks._ImportHookChainedLoader)
 
     assert finder.find_spec(module_name, None) is None
+
+
+@pytest.fixture
+def autolog_writes_config(monkeypatch):
+    """
+    A stub whose calls write `AUTOLOGGING_INTEGRATIONS`, mimicking what a real
+    `@autologging_integration`-decorated `autolog()` does. The plain recording stub used by
+    `recorded_autolog_calls` never touches the registry, so it can't exercise the
+    config-restoration branches in the `finally` block.
+    """
+
+    def fake_get_autolog_function(flavor):
+        def autolog(log_traces=_UNSET, log_models=_UNSET, disable=_UNSET, silent=_UNSET):
+            passed = {
+                "log_traces": log_traces,
+                "log_models": log_models,
+                "disable": disable,
+                "silent": silent,
+            }
+            AUTOLOGGING_INTEGRATIONS[flavor] = {k: v for k, v in passed.items() if v is not _UNSET}
+
+        return autolog
+
+    monkeypatch.setattr(trace_module, "get_autolog_function", fake_get_autolog_function)
+
+
+def test_nested_entry_restores_outer_hooks(recorded_autolog_calls):
+    with configure_autologging_for_evaluation():
+        outer_hooks = {
+            module_name: import_hooks._post_import_hooks[module_name]
+            for module_name in SUPPORTED_MODULE_TO_FLAVOR
+        }
+
+        with configure_autologging_for_evaluation():
+            # The inner entry's overwrite=True registration rebinds each deferred module's hook
+            # list rather than mutating it (import_hooks/__init__.py:132-136), dropping the outer
+            # hook because dedup compares by __name__ and every _setup_autolog shares that name.
+            for module_name in DEFERRED_MODULES:
+                assert import_hooks._post_import_hooks[module_name] is not outer_hooks[module_name]
+
+        # Exiting the inner block must restore the exact outer list object, not merely an equal
+        # one, and must not remove the outer registration.
+        for module_name, outer_list in outer_hooks.items():
+            assert import_hooks._post_import_hooks[module_name] is outer_list
+        assert set(SUPPORTED_MODULE_TO_FLAVOR) <= set(import_hooks._post_import_hooks)
+
+    # Keys are removed only once the outer block itself exits.
+    assert set(SUPPORTED_MODULE_TO_FLAVOR).isdisjoint(import_hooks._post_import_hooks)
+
+
+@pytest.mark.parametrize("module_name", sorted(DEFERRED_MODULES))
+def test_nested_entry_hooks_still_resolve_their_own_flavor(recorded_autolog_calls, module_name):
+    """
+    All 29 modules share one `_setup_autolog` object per entry, and the outer and inner entries'
+    hook objects both present `__name__ == "_setup_autolog"` -- the case most likely to cross-wire
+    flavor resolution if the module -> flavor lookup were ever broken under nesting.
+    """
+    flavor = SUPPORTED_MODULE_TO_FLAVOR[module_name]
+
+    with configure_autologging_for_evaluation():
+        with configure_autologging_for_evaluation():
+            already_fired = len(recorded_autolog_calls)
+            fire_hooks(module_name)
+
+            assert recorded_autolog_calls[already_fired:] == [(flavor, expected_config(True))]
+
+
+def test_repeated_entry_does_not_grow_registry(recorded_autolog_calls):
+    before = dict(import_hooks._post_import_hooks)
+
+    with configure_autologging_for_evaluation():
+        pass
+    with configure_autologging_for_evaluation():
+        pass
+
+    assert import_hooks._post_import_hooks == before
+
+
+@pytest.mark.parametrize(
+    "prior_config",
+    [None, {"log_traces": False, "silent": True}],
+    ids=["no_prior_config", "with_prior_config"],
+)
+def test_exit_restores_autologging_integrations(autolog_writes_config, prior_config):
+    """
+    Teardown's config-restoration loop has two branches: pop the entry when there was no prior
+    config (Branch B), or write the prior config back exactly (Branch A).
+    """
+    if not DEFERRED_MODULES:
+        pytest.skip("every autolog-capable flavor module is already imported")
+
+    module_name = DEFERRED_MODULES[0]
+    flavor = SUPPORTED_MODULE_TO_FLAVOR[module_name]
+    if prior_config is not None:
+        AUTOLOGGING_INTEGRATIONS[flavor] = prior_config
+
+    with configure_autologging_for_evaluation():
+        fire_hooks(module_name)
+        assert AUTOLOGGING_INTEGRATIONS.get(flavor) != prior_config
+
+    assert AUTOLOGGING_INTEGRATIONS.get(flavor) == prior_config
+
+
+@pytest.mark.parametrize("flavor", sorted(SUPPORTED_MODULE_TO_FLAVOR.values()))
+def test_disabled_flavor_registers_no_hook(recorded_autolog_calls, flavor):
+    module_name = FLAVOR_TO_MODULE_NAME[flavor]
+    AUTOLOGGING_INTEGRATIONS[flavor] = {"disable": True}
+
+    with configure_autologging_for_evaluation():
+        assert module_name not in import_hooks._post_import_hooks
+        assert set(SUPPORTED_MODULE_TO_FLAVOR) - {module_name} <= set(
+            import_hooks._post_import_hooks
+        )
